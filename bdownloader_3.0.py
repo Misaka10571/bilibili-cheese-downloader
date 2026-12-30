@@ -1,7 +1,8 @@
 from os import path, makedirs, remove, listdir
 from subprocess import run, Popen, PIPE, STDOUT, TimeoutExpired
 from time import sleep
-from json import loads, dumps
+from json import dump, loads, dumps
+from types import SimpleNamespace
 from re import compile
 from uuid import uuid4
 from tqdm import tqdm
@@ -835,6 +836,44 @@ def cleanup_temp_dir():
         except Exception as e:
             logger.error(f"清理临时目录时出错: {e}")
 
+def detect_best_streams_safe(download_url_data):
+    """解析最佳音视频流；遇到 bilibili-api 尚未收录的音质/画质枚举值时安全降级。"""
+    detector = video.VideoDownloadURLDataDetecter(data=download_url_data)
+    try:
+        return detector.detect_best_streams()
+    except ValueError as exc:
+        if "AudioQuality" not in str(exc) and "VideoQuality" not in str(exc):
+            raise
+        dash = download_url_data.get("dash") if isinstance(download_url_data, dict) else None
+        if not isinstance(dash, dict):
+            raise
+        known_audio_ids = {
+            member.value for member in getattr(video, "AudioQuality", ())
+        }
+        raw_audios = dash.get("audio") if isinstance(dash.get("audio"), list) else []
+        raw_videos = dash.get("video") if isinstance(dash.get("video"), list) else []
+        if known_audio_ids and raw_audios:
+            filtered_audios = [a for a in raw_audios if isinstance(a, dict) and a.get("id") in known_audio_ids]
+            if filtered_audios:
+                sanitized_dash = dict(dash)
+                sanitized_dash["audio"] = filtered_audios
+                sanitized_data = dict(download_url_data)
+                sanitized_data["dash"] = sanitized_dash
+                try:
+                    return video.VideoDownloadURLDataDetecter(data=sanitized_data).detect_best_streams()
+                except ValueError:
+                    pass
+        if raw_videos and raw_audios:
+            best_video = max(raw_videos, key=lambda item: item.get("bandwidth", 0))
+            best_audio = max(raw_audios, key=lambda item: item.get("bandwidth", 0))
+            video_url = best_video.get("baseUrl") or best_video.get("base_url")
+            audio_url = best_audio.get("baseUrl") or best_audio.get("base_url")
+            if video_url and audio_url:
+                logger.warning(f"检测到未知音视频质量枚举（{exc}），已按最高码率回退选择流")
+                return [SimpleNamespace(url=video_url), SimpleNamespace(url=audio_url)]
+        raise
+
+
 # 处理单个视频的下载和合成 - 优化为一节课一节课处理
 async def process_episode(ep, position_index, total_count, semaphore, course_folder, 
                           original_index, convert_to_h265=False, convert_framerate=False, 
@@ -853,8 +892,7 @@ async def process_episode(ep, position_index, total_count, semaphore, course_fol
             download_url_data = await ep.get_download_url()
             
             # 解析下载链接
-            detector = video.VideoDownloadURLDataDetecter(data=download_url_data)
-            streams = detector.detect_best_streams()
+            streams = detect_best_streams_safe(download_url_data)
             
             # 在这里定义 audio_file 和 video_file
             audio_file = f"./download/temp/{filename_prefix}_audio.m4s"
@@ -925,14 +963,15 @@ async def process_episode(ep, position_index, total_count, semaphore, course_fol
             pass
         
         # 保存失败信息
+        makedirs("./download/failed", exist_ok=True)
         error_info = {
             "position_index": position_index,
             "original_index": original_index,
-            "episode": ep,
+            "episode": ep.get_epid() if hasattr(ep, "get_epid") else str(ep),
             "error": str(e)
         }
         with open(f"./download/failed/{original_index:03d}_error.json", "w", encoding="utf-8") as f:
-            dumps(error_info, f, indent=2, ensure_ascii=False)
+            dump(error_info, f, indent=2, ensure_ascii=False, default=str)
             
         return {"success": False, "position_index": position_index, "original_index": original_index, "episode": ep, "error": str(e)}
 
